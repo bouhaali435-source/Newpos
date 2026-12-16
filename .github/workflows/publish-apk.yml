@@ -1,37 +1,127 @@
-name: Build Debug APK
+name: Publish Debug APK Release
 
 on:
-  workflow_dispatch:
   push:
-    branches: [ "main" ]
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
-  build:
+  publish-apk:
+    name: Validate and Publish Debug APK Release
     runs-on: ubuntu-latest
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up JDK 17
+      - name: Check for prebuilt APK in repository
+        id: check_prebuilt
+        run: |
+          set -euo pipefail
+          if [ -f "apk-distribution/app-debug.apk" ] && [ -s "apk-distribution/app-debug.apk" ]; then
+            echo "has_prebuilt=true" >> "$GITHUB_OUTPUT"
+            echo "apk_path=apk-distribution/app-debug.apk" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_prebuilt=false" >> "$GITHUB_OUTPUT"
+            echo "apk_path=app/build/outputs/apk/debug/app-debug.apk" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up JDK 17 (fallback if prebuilt APK missing)
+        if: steps.check_prebuilt.outputs.has_prebuilt != 'true'
         uses: actions/setup-java@v4
         with:
           java-version: '17'
           distribution: 'temurin'
 
-      - name: Generate debug.keystore
+      - name: Generate debug.keystore (fallback if missing)
+        if: steps.check_prebuilt.outputs.has_prebuilt != 'true'
         run: |
-          keytool -genkeypair -v -keystore debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
-          cp debug.keystore app/debug.keystore
+          if [ ! -f "debug.keystore" ]; then
+            keytool -genkeypair -v -keystore debug.keystore -storepass android \
+              -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 \
+              -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+          fi
 
-      - name: Setup Gradle
+      - name: Setup Gradle (fallback if prebuilt APK missing)
+        if: steps.check_prebuilt.outputs.has_prebuilt != 'true'
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Build Debug APK
-        run: ./gradlew assembleDebug
+      - name: Build Debug APK (fallback if prebuilt APK missing)
+        if: steps.check_prebuilt.outputs.has_prebuilt != 'true'
+        run: ./gradlew :app:assembleDebug
 
-      - name: Upload APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: app-debug
-          path: app/build/outputs/apk/debug/app-debug.apk
+      - name: Validate APK and compute checksum
+        id: validate
+        run: |
+          set -euo pipefail
+          APK_PATH="${{ steps.check_prebuilt.outputs.apk_path }}"
 
+          if [ ! -f "$APK_PATH" ] || [ ! -s "$APK_PATH" ]; then
+            echo "::error::APK file missing or empty at $APK_PATH"
+            exit 1
+          fi
+
+          if [ "${{ steps.check_prebuilt.outputs.has_prebuilt }}" = "true" ] && [ -f "apk-distribution/app-debug.apk.sha256" ]; then
+            (cd apk-distribution && sha256sum -c app-debug.apk.sha256)
+          fi
+
+          unzip -tq "$APK_PATH"
+
+          APK_SHA256="$(sha256sum "$APK_PATH" | awk '{print $1}')"
+          APK_SIZE_BYTES="$(stat -c%s "$APK_PATH")"
+          APK_SIZE_HUMAN="$(ls -lh "$APK_PATH" | awk '{print $5}')"
+
+          echo "sha256=${APK_SHA256}" >> "$GITHUB_OUTPUT"
+          echo "size_bytes=${APK_SIZE_BYTES}" >> "$GITHUB_OUTPUT"
+          echo "size_human=${APK_SIZE_HUMAN}" >> "$GITHUB_OUTPUT"
+
+      - name: Create published GitHub Release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          APK_PATH="${{ steps.check_prebuilt.outputs.apk_path }}"
+          TAG="debug-apk-build-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
+          SHA256="${{ steps.validate.outputs.sha256 }}"
+          SIZE_BYTES="${{ steps.validate.outputs.size_bytes }}"
+          SIZE_HUMAN="${{ steps.validate.outputs.size_human }}"
+          LATEST_DOWNLOAD_URL="https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/app-debug.apk"
+
+          NOTES=$(cat <<EOF
+          Android Debug APK for Superette Assistant (مساعد السبيرة).
+
+          - **Tag:** \`${TAG}\`
+          - **Asset:** \`app-debug.apk\`
+          - **Size:** ${SIZE_HUMAN} (${SIZE_BYTES} bytes)
+          - **SHA-256:** \`${SHA256}\`
+          - **Direct Latest Download:** ${LATEST_DOWNLOAD_URL}
+          EOF
+          )
+
+          RELEASE_URL=$(gh release create "$TAG" \
+            "${APK_PATH}#app-debug.apk" \
+            --title "Debug APK (${TAG})" \
+            --notes "$NOTES" \
+            --latest)
+
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "release_url=${RELEASE_URL}" >> "$GITHUB_OUTPUT"
+          echo "download_url=${LATEST_DOWNLOAD_URL}" >> "$GITHUB_OUTPUT"
+
+      - name: Write Job Summary
+        run: |
+          {
+            echo "## Debug APK Published"
+            echo ""
+            echo "- **Release Tag:** \`${{ steps.release.outputs.tag }}\`"
+            echo "- **APK Size:** ${{ steps.validate.outputs.size_human }} (${{ steps.validate.outputs.size_bytes }} bytes)"
+            echo "- **SHA-256:** \`${{ steps.validate.outputs.sha256 }}\`"
+            echo "- **Release Page:** ${{ steps.release.outputs.release_url }}"
+            echo "- **Direct Latest APK Download URL:** ${{ steps.release.outputs.download_url }}"
+          } >> "$GITHUB_STEP_SUMMARY"
